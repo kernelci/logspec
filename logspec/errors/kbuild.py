@@ -123,9 +123,8 @@ class KbuildCompilerError(Error):
                 return True
         return False
 
-    def _parse_compiler_error_line(self, text):
-        """Searches for and parses compiler errors/warnings that are
-        contained in a single line (see the regex below for details).
+    def _parse_compiler_diagnostic(self, text):
+        """Look for a source diagnostic or an error assembling the object.
 
         Returns:
           The end position of the error in text
@@ -137,6 +136,11 @@ class KbuildCompilerError(Error):
         file_pattern = os.path.splitext(self.target)[0]
         match = re.search(fr'^.*?(?P<src_file>{file_pattern}.*?):(?P<line_no>\d+):(?P<position>\d+): (?P<type>.*?): (?P<message>.*?)\n',
                           text, flags=re.MULTILINE)
+        # A compiler warning can precede a fatal assembler error. Preserve
+        # the priority of explicit compiler errors for the target.
+        if not match or match.group('type') in ('warning', 'note'):
+            if self._parse_assembler_error(text):
+                return len(text)
         if match:
             self._report = text[match.start():]
             self.src_file = match.group('src_file')
@@ -146,6 +150,41 @@ class KbuildCompilerError(Error):
             self.error_summary = match.group('message')
             return len(text)
         return 0
+
+    def _parse_assembler_error(self, text):
+        """Find GNU as diagnostics for a compiler-generated assembly file."""
+        if not self.target.endswith('.o') or 'Assembler messages:' not in text:
+            return False
+
+        # Parallel jobs can have the same object basename. Only consider
+        # a contiguous block for one file immediately before Make failed.
+        block = re.search(
+            rf'^{TIMESTAMP}(?P<asm>[^\s:]+\.s): Assembler messages:\r?\n'
+            rf'(?:{TIMESTAMP}(?P=asm):.*\n)+'
+            rf'(?:{TIMESTAMP}clang(?:-\d+)?: error: assembler command failed.*\n)?\Z',
+            text, flags=re.MULTILINE,
+        )
+        if not block:
+            return False
+
+        # Clang keeps the basename (core-231e74.s for kernel/sched/core.o).
+        # GCC uses an anonymous ccXXXXXX.s file.
+        stem = os.path.splitext(os.path.basename(self.target))[0]
+        name = os.path.basename(block.group('asm'))
+        if not (
+            re.fullmatch(re.escape(stem) + r'-[0-9a-f]{6}\.s', name)
+            or re.fullmatch(r'cc[a-zA-Z0-9]{6}\.s', name)
+        ):
+            return False
+
+        error = re.search(r'\.s:\d+: (?:Error|Fatal error): (.+)', block.group())
+        if not error:
+            return False
+        # Keep temporary names and generated line numbers out of the signature.
+        self._report = block.group()
+        self.error_type += ".assembler_error"
+        self.error_summary = error.group(1).strip()
+        return True
 
     def _parse_compiler_error_block(self, text):
         """Parses compiler errors that are laid out in a block of lines.
@@ -204,7 +243,7 @@ class KbuildCompilerError(Error):
         # Get the error text block
         logging.debug(f"[_parse_compiler_error_block()] target: {self.target}")
         block_start = _find_error_block(text, self.target)
-        if not block_start:
+        if block_start is None:
             return 0
         self._report = text[block_start:]
         logging.debug(f"[_parse_compiler_error_block()] block: {text[block_start:]}")
@@ -222,8 +261,8 @@ class KbuildCompilerError(Error):
         specific file (self.target) and updates the object with the
         extracted information.
 
-        Strategy 1: Search for lines that look like a compiler
-        error/warning message.
+        Strategy 1: Search for a compiler diagnostic or a temporary
+        assembly file with an assembler error.
 
         Strategy 2: Search for a line that contains the target string,
         then look for the error block starting after it, where the error
@@ -237,7 +276,7 @@ class KbuildCompilerError(Error):
         found).
         """
         parse_strategies = [
-            self._parse_compiler_error_line,
+            self._parse_compiler_diagnostic,
             self._parse_compiler_error_block,
         ]
 
@@ -681,12 +720,10 @@ def find_kbuild_error(text):
             # Catch-all condition for non-specific errors
             error = KbuildGenericError(script=script, target=target)
         error.parse(error_text)
-        if isinstance(error, KbuildGenericError) and not error._report:
-            # Some generic failures have no preceding diagnostic or target
-            # occurrence.  The Make failure is still useful context and must
-            # not result in an empty report body.
-            line_start = text.rfind('\n', 0, start) + 1
-            error._report = f"{text[line_start:end]}\n"
+        if not error._report and isinstance(error, (KbuildGenericError, KbuildCompilerError)):
+            # Keep the Make failure when no diagnostic could be matched
+            # to this target, as can happen with silent builds.
+            error._report = match.group(0) + "\n"
     else:
         # Unrecognized error, these are marked as unknown and not parsed
         error = KbuildUnknownError(error_str)

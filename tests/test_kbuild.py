@@ -8,6 +8,7 @@ import json
 import pytest
 
 import tests.setup
+from logspec.errors.kbuild import find_kbuild_error
 from logspec.main import load_parser_and_parse_log, format_data_output
 
 
@@ -630,6 +631,120 @@ def test_kbuild_dtc_check_report():
         "288.8-296.3\n"
         "ERROR: Input tree has errors, aborting (use -f to force output)\n"
     )
+
+
+@pytest.mark.parametrize("preceding", [
+    "",
+    "/tmp/core-234567.s: Assembler messages:\n"
+    "/tmp/core-234567.s:11: Error: unrelated instruction\n",
+])
+def test_kbuild_compiler_block_takes_precedence_over_earlier_output(preceding):
+    diagnostic = "  CC      kernel/sched/core.o\nclang: error: unknown argument '-bad'\n"
+    failure = "make[3]: *** [scripts/Makefile.build:273: kernel/sched/core.o] Error 1\n"
+    error = find_kbuild_error(preceding + diagnostic + failure)['error']
+    assert error._report == diagnostic
+    assert error.error_type == "kbuild.compiler.error"
+    assert error.error_summary == "clang: error: unknown argument '-bad'"
+
+
+def test_kbuild_clang_assembler_report():
+    # A silent build has no CC line tying the temporary .s file to the object.
+    diagnostic = (
+        "/tmp/core-231e74.s: Assembler messages:\n"
+        "/tmp/core-231e74.s:1573: Error: unrecognized opcode `prefetch.r 0(a0)', "
+        "extension `zicbop' required\n"
+        "/tmp/core-231e74.s:1574: Error: unrecognized opcode `prefetch.r 64(a0)', "
+        "extension `zicbop' required\n"
+        "clang: error: assembler command failed with exit code 1 (use -v to see invocation)\n"
+    )
+    failure = (
+        "make[3]: *** [/tmp/kci/linux/scripts/Makefile.build:273: "
+        "kernel/sched/core.o] Error 1\n"
+    )
+    log = "make --silent --keep-going --jobs=8\n" + diagnostic + failure
+    error = find_kbuild_error(log)['error']
+    assert error.target == "kernel/sched/core.o"
+    assert error.error_type == "kbuild.compiler.assembler_error"
+    assert error.error_summary == (
+        "unrecognized opcode `prefetch.r 0(a0)', extension `zicbop' required"
+    )
+    assert error._report == diagnostic
+
+    # Only the excerpt should depend on the temporary file and timestamps.
+    rerun = log.replace('/tmp/core-231e74', '/var/tmp/core-abc123')
+    rerun = rerun.replace('1573', '1500')
+    rerun = ''.join('00:01:02 ' + line for line in rerun.splitlines(keepends=True))
+    other = find_kbuild_error(rerun)['error']
+    assert other._signature == error._signature
+    assert other._report.startswith("00:01:02 /var/tmp/core-abc123.s: Assembler messages:")
+
+
+def test_kbuild_gcc_assembler_report():
+    log_file = os.path.join(LOG_DIR, 'kbuild__xx_001.log')
+    parsed_data = load_parser_and_parse_log(
+        log_file, 'kbuild', tests.setup.PARSER_DEFS_FILE
+    )
+    error = parsed_data['errors'][0]
+    assert error.target == "arch/arm64/kernel/vdso32/vgettimeofday.o"
+    assert error.error_type == "kbuild.compiler.assembler_error"
+    assert error.error_summary == "invalid barrier type -- `dmb ishld'"
+    assert error._report.startswith("/tmp/cclji32d.s: Assembler messages:\n")
+    assert error._report.count("invalid barrier type") == 6
+    assert "make[" not in error._report
+
+
+def test_kbuild_assembler_uses_the_block_before_make():
+    # Parallel builds can compile core.o in several directories. A warning
+    # from the failing source can also precede the actual assembler error.
+    earlier = (
+        "/tmp/core-234567.s: Assembler messages:\n"
+        "/tmp/core-234567.s:11: Error: unrelated instruction\n"
+        "kernel/sched/core.c:10:2: warning: unused variable\n"
+    )
+    diagnostic = (
+        "/tmp/core-a12345.s: Assembler messages:\n"
+        "/tmp/core-a12345.s:22: Warning: first warning\n"
+        "/tmp/core-a12345.s:23: Error: invalid operand\n"
+    )
+    failure = "make[3]: *** [scripts/Makefile.build:273: kernel/sched/core.o] Error 1\n"
+    error = find_kbuild_error(earlier + diagnostic + failure)['error']
+    assert error.error_summary == "invalid operand"
+    assert error._report == diagnostic
+
+
+def test_kbuild_explicit_compiler_error_precedes_anonymous_assembly():
+    diagnostic = "kernel/sched/core.c:21:4: error: undeclared identifier\n"
+    unrelated = (
+        "/tmp/ccabcdef.s: Assembler messages:\n"
+        "/tmp/ccabcdef.s:11: Error: unrelated instruction\n"
+    )
+    failure = "make[3]: *** [scripts/Makefile.build:273: kernel/sched/core.o] Error 1\n"
+    error = find_kbuild_error(diagnostic + unrelated + failure)['error']
+    assert error.error_summary == "undeclared identifier"
+    assert error.error_type == "kbuild.compiler.error"
+
+
+@pytest.mark.parametrize("preceding", [
+    "",
+    "/tmp/core-abcdef.s: Assembler messages:\n"
+    "/tmp/core-abcdef.s:10: Warning: no error here\n",
+    "/tmp/core-db.s: Assembler messages:\n"
+    "/tmp/core-db.s:220: Error: different source file\n",
+    "/tmp/tiny-6ea42c.s: Assembler messages:\n"
+    "/tmp/tiny-6ea42c.s:220: Error: invalid instruction\n"
+    "clang: error: assembler command failed with exit code 1\n",
+    "/tmp/ccabcdef.s: Assembler messages:\n"
+    "/tmp/ccabcdef.s:220: Error: invalid instruction\n"
+    "  CC      kernel/rcu/tiny.o\n",
+])
+def test_kbuild_compiler_make_fallback_report(preceding):
+    # A different job's diagnostics must not be attributed to this object.
+    failure = (
+        "00:01:02 make[3]: *** [scripts/Makefile.build:273: kernel/sched/core.o] Error 1"
+    )
+    error = find_kbuild_error(preceding + failure)['error']
+    assert error.error_type == "kbuild.compiler"
+    assert error._report == failure + "\n"
 
 
 def test_kbuild_generic_make_fallback_report():
